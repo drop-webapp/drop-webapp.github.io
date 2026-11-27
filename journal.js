@@ -471,7 +471,7 @@ function renderSharedAudio(card, recordings) {
   recordings.forEach((record, index) => {
     const row = node("div", undefined, "public-recording");
     const player = new Audio(); player.preload = "none";
-    const label = "语音 " + (index + 1);
+    const label = recordings.length === 1 ? "语音" : "语音 " + (index + 1);
     const duration = node("small", durationLabel(record.duration_seconds || 0));
     const status = node("small"); status.setAttribute("role", "status");
     const seek = node("input"); seek.type = "range"; seek.min = 0; seek.max = 100; seek.step = .1; seek.value = 0; seek.disabled = true; seek.setAttribute("aria-label", label + "播放进度");
@@ -594,6 +594,7 @@ function renderEditor() {
   renderRefinementState();
   editorStatus(localFailures.has(draft.id) ? "本机草稿未能保存，请不要关闭页面。" : drafts.has(draft.id) ? "草稿留在本机 · 仅自己可见" : "仅自己可见", localFailures.has(draft.id));
   $("save").disabled = saving || (pendingVoice?.id === draft.id && voiceState === "processing");
+  $("record").hidden = hasDraftAudio(draft);
   $("record").disabled = voiceState === "processing";
   resizeEditor();
 }
@@ -814,16 +815,19 @@ function setVoiceState(state, detail) {
   $("pause-recording").querySelector("use").setAttribute("href", state === "paused" ? "#i-play" : "#i-pause");
   if (!live) scene.style.setProperty("--level", 0);
 }
+function hasDraftAudio(draft) {
+  return Boolean(draft?.audio || draft?.audioUploaded || draft?.recordings?.length);
+}
 async function startRecording(draft = null) {
+  if (hasDraftAudio(draft)) {
+    editorStatus("这一滴已经有语音了，可以试听或编辑文字。", true);
+    return;
+  }
   if (startingVoice || capture || voiceState === "starting" || voiceState === "processing" || signingOut) return;
   updateHomeDate();
   if (!navigator.mediaDevices?.getUserMedia || (!window.MediaRecorder && !window.AudioWorkletNode)) {
     setVoiceState("error", "这个浏览器暂时无法录音，可以先写几句。");
     $("voice-hint").textContent = "也可以在 Safari 或 Chrome 中打开一滴"; return;
-  }
-  if (draft?.audio && !draft.audioUploaded) {
-    editorStatus("上一段声音还没上传完成。先重试保存声音，再接着说。", true);
-    return;
   }
   startingVoice = true;
   if (draft) {
