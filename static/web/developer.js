@@ -274,29 +274,93 @@
   function setupAdmin() {
     const manifest = document.createElement("link"); manifest.rel = "manifest"; manifest.href = "/static/web/admin.webmanifest"; document.head.append(manifest);
     let sending = false, loginBusy = false, nextSend = 0, installPrompt;
+    let enroll = false, challenge = "", setupMfa = false, mfaBusy = false;
     const status = $("admin-login-status");
-    const messages = {invalid_admin_login: "验证码无效或已过期，请检查后重试。", rate_limit_exceeded: "尝试次数较多，请稍后再试。", admin_mail_unavailable: "邮件暂时无法发送，请稍后重试。"};
+    const messages = {invalid_admin_login: "登录信息无效，请检查后重试。", rate_limit_exceeded: "尝试次数较多，请稍后再试。", admin_mail_unavailable: "邮件暂时无法发送，请稍后重试。", invalid_mfa_code: "动态口令不正确。", mfa_setup_expired: "绑定已过期，请重新登录后再绑定。"};
     async function auth(path, body) {
-      const response = await (window.dropApiFetch || fetch)(path, {method:"POST", credentials:"same-origin", cache:"no-store", redirect:"error", headers:{"Content-Type":"application/json", "X-CSRFToken":config.csrfToken}, body:JSON.stringify(body), signal:AbortSignal.timeout(20000)});
+      const headers = {"Content-Type":"application/json", "X-CSRFToken":config.csrfToken};
+      if (config.authenticated) headers["X-Drop-Admin"] = String(config.userId);
+      const response = await (window.dropApiFetch || fetch)(path, {method:"POST", credentials:"same-origin", cache:"no-store", redirect:"error", headers, body:JSON.stringify(body), signal:AbortSignal.timeout(20000)});
       const data = await response.json().catch(() => ({}));
       if (!response.ok) throw Error(response.status === 403 ? "页面已过期，请刷新后重试。" : messages[data.error] || "暂时无法登录，请稍后重试。");
       return data;
     }
+    function renderLoginMode() {
+      $("admin-login-heading").textContent = challenge ? "二次验证" : enroll ? "设置管理密码" : "管理员登录";
+      $("admin-password-fields").hidden = Boolean(challenge);
+      $("admin-enrollment-fields").hidden = !enroll;
+      $("admin-factor-fields").hidden = !challenge;
+      $("admin-password").autocomplete = enroll ? "new-password" : "current-password";
+      $("admin-login-submit").textContent = challenge ? "验证并登录" : enroll ? "设置密码并登录" : "继续";
+      $("admin-login-mode").textContent = challenge || enroll ? "返回登录" : "首次设置管理密码";
+    }
+    $("admin-login-mode").addEventListener("click", () => {
+      if (loginBusy || sending) return;
+      enroll = !enroll && !challenge;
+      challenge = "";
+      $("admin-password").value = $("admin-code").value = $("admin-email-code").value = "";
+      status.textContent = enroll ? "请设置至少 12 个字符的管理密码。" : "";
+      renderLoginMode();
+    });
     $("admin-send-code").addEventListener("click", async () => {
       if (sending || Date.now() < nextSend) return;
       sending = true; $("admin-send-code").disabled = true;
-      try { await auth("/api/admin/email-code/", {email:$("admin-email").value.trim()}); nextSend = Date.now() + 60000; status.textContent = "验证码已请求。请查看管理员邮箱，10 分钟内有效。"; $("admin-code").focus(); }
+      try { await auth("/api/admin/email-code/", {email:$("admin-email").value.trim()}); nextSend = Date.now() + 60000; status.textContent = "如果该账号尚未设置管理密码，请查看邮箱验证码。"; $("admin-email-code").focus(); }
       catch(error) {status.textContent = error.message;}
       finally {sending = false; $("admin-send-code").disabled = false;}
     });
     $("admin-login-form").addEventListener("submit", async event => {
       event.preventDefault(); if (loginBusy) return;
-      if (!/^[0-9]{6}$/.test($("admin-code").value)) { status.textContent = "请输入 6 位邮箱验证码。"; return; }
+      const email = $("admin-email").value.trim();
+      const password = $("admin-password").value;
+      const email_code = $("admin-email-code").value;
+      const code = $("admin-code").value.trim();
+      if (challenge ? !code : !email || !password || enroll && (password.length < 12 || !/^[0-9]{6}$/.test(email_code))) {
+        status.textContent = "请填写登录所需的信息。"; return;
+      }
+      const payload = challenge ? {email, method:$("admin-factor").value, challenge, code}
+        : enroll ? {email, method:"enroll", password, email_code} : {email, method:"password", password};
       loginBusy = true; $("admin-login-submit").disabled = true;
-      try {await auth("/api/admin/login/", {email:$("admin-email").value.trim(), code:$("admin-code").value}); $("admin-code").value = ""; location.replace("/developer/admin/");}
+      try {
+        const result = await auth("/api/admin/login/", payload);
+        $("admin-password").value = "";
+        if (result.mfa_required) {
+          challenge = result.challenge; enroll = false;
+          status.textContent = ""; renderLoginMode(); $("admin-code").focus(); return;
+        }
+        $("admin-code").value = ""; location.replace("/developer/admin/");
+      }
       catch(error) {status.textContent = error.message;}
       finally {loginBusy = false; $("admin-login-submit").disabled = false;}
     });
+    $("admin-mfa-settings").hidden = !config.authenticated || config.mfaEnabled;
+    $("admin-mfa-form").addEventListener("submit", async event => {
+      event.preventDefault(); if (mfaBusy) return;
+      const control = $("admin-mfa-submit");
+      const notice = $("admin-mfa-status");
+      mfaBusy = control.disabled = true;
+      try {
+        const result = await auth("/api/admin/mfa/", setupMfa
+          ? {action:"confirm", code:$("admin-mfa-code").value.trim()}
+          : {action:"setup", password:$("admin-mfa-password").value});
+        notice.textContent = "";
+        $("admin-mfa-password").value = "";
+        if (!setupMfa) {
+          setupMfa = true;
+          $("admin-mfa-secret").textContent = result.secret;
+          $("admin-mfa-password-fields").hidden = true;
+          $("admin-mfa-confirm-fields").hidden = false;
+          control.textContent = "验证并启用";
+          $("admin-mfa-code").focus(); return;
+        }
+        $("admin-mfa-secret").textContent = $("admin-mfa-code").value = "";
+        $("admin-mfa-form").hidden = true;
+        $("admin-recovery-codes").textContent = result.recovery_codes.join("\n");
+        $("admin-recovery").hidden = false;
+      } catch (error) { notice.textContent = error.message; }
+      finally { mfaBusy = control.disabled = false; }
+    });
+    $("admin-recovery-done").addEventListener("click", () => location.replace("/developer/admin/"));
     $("admin-logout").addEventListener("click", async () => {try {await api("/api/admin/logout/", {}); invalidatePage(); location.replace("/developer/admin/");} catch(error) {pageError(error);} });
     $("admin-search").addEventListener("input", renderApplications);
     if ("serviceWorker" in navigator) navigator.serviceWorker.register("/developer/sw.js", {scope:"/developer/"}).catch(() => {});
