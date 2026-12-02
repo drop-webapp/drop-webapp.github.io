@@ -274,7 +274,7 @@
   function setupAdmin() {
     const manifest = document.createElement("link"); manifest.rel = "manifest"; manifest.href = "/static/web/admin.webmanifest"; document.head.append(manifest);
     let sending = false, loginBusy = false, nextSend = 0, installPrompt;
-    let enroll = false, challenge = "", setupMfa = false, mfaBusy = false;
+    let enroll = false, enrollmentFactor = false, challenge = "", setupMfa = false, mfaBusy = false;
     const status = $("admin-login-status");
     const messages = {invalid_admin_login: "登录信息无效，请检查后重试。", rate_limit_exceeded: "尝试次数较多，请稍后再试。", admin_mail_unavailable: "邮件暂时无法发送，请稍后重试。", invalid_mfa_code: "动态口令不正确。", mfa_setup_expired: "绑定已过期，请重新登录后再绑定。"};
     async function auth(path, body) {
@@ -282,14 +282,20 @@
       if (config.authenticated) headers["X-Drop-Admin"] = String(config.userId);
       const response = await (window.dropApiFetch || fetch)(path, {method:"POST", credentials:"same-origin", cache:"no-store", redirect:"error", headers, body:JSON.stringify(body), signal:AbortSignal.timeout(20000)});
       const data = await response.json().catch(() => ({}));
-      if (!response.ok) throw Error(response.status === 403 ? "页面已过期，请刷新后重试。" : messages[data.error] || "暂时无法登录，请稍后重试。");
+      if (!response.ok) throw Object.assign(Error(response.status === 403 ? "页面已过期，请刷新后重试。" : messages[data.error] || "暂时无法登录，请稍后重试。"), { code: data.error });
       return data;
     }
     function renderLoginMode() {
       $("admin-login-heading").textContent = challenge ? "二次验证" : enroll ? "设置管理密码" : "管理员登录";
       $("admin-password-fields").hidden = Boolean(challenge);
+      $("admin-email").disabled = $("admin-password").disabled = Boolean(challenge);
       $("admin-enrollment-fields").hidden = !enroll;
-      $("admin-factor-fields").hidden = !challenge;
+      $("admin-email-code").disabled = !enroll;
+      $("admin-email-code").required = enroll;
+      const needsFactor = Boolean(challenge) || enrollmentFactor;
+      $("admin-factor-fields").hidden = !needsFactor;
+      $("admin-factor").disabled = $("admin-code").disabled = !needsFactor;
+      $("admin-code").required = needsFactor;
       $("admin-password").autocomplete = enroll ? "new-password" : "current-password";
       $("admin-login-submit").textContent = challenge ? "验证并登录" : enroll ? "设置密码并登录" : "继续";
       $("admin-login-mode").textContent = challenge || enroll ? "返回登录" : "首次设置管理密码";
@@ -297,6 +303,7 @@
     $("admin-login-mode").addEventListener("click", () => {
       if (loginBusy || sending) return;
       enroll = !enroll && !challenge;
+      enrollmentFactor = false;
       challenge = "";
       $("admin-password").value = $("admin-code").value = $("admin-email-code").value = "";
       status.textContent = enroll ? "请设置至少 12 个字符的管理密码。" : "";
@@ -318,8 +325,10 @@
       if (challenge ? !code : !email || !password || enroll && (password.length < 12 || !/^[0-9]{6}$/.test(email_code))) {
         status.textContent = "请填写登录所需的信息。"; return;
       }
-      const payload = challenge ? {email, method:$("admin-factor").value, challenge, code}
-        : enroll ? {email, method:"enroll", password, email_code} : {email, method:"password", password};
+      const factor = $("admin-factor").value;
+      const payload = challenge ? {email, method:factor, challenge, code}
+        : enroll ? {email, method:"enroll", password, email_code,
+          ...(enrollmentFactor ? {factor_method:factor, code} : {})} : {email, method:"password", password};
       loginBusy = true; $("admin-login-submit").disabled = true;
       try {
         const result = await auth("/api/admin/login/", payload);
@@ -330,7 +339,23 @@
         }
         $("admin-code").value = ""; location.replace("/developer/admin/");
       }
-      catch(error) {status.textContent = error.message;}
+      catch(error) {
+        if (error.code === "admin_password_setup_required") {
+          enroll = true;
+          enrollmentFactor = false;
+          $("admin-password").value = "";
+          status.textContent = "请先为这个账号设置管理密码。";
+          renderLoginMode();
+          $("admin-password").focus();
+        } else if (error.code === "admin_enrollment_factor_required") {
+          enrollmentFactor = true;
+          status.textContent = "邮箱已验证，请输入原验证器的动态口令或一次性恢复码。";
+          renderLoginMode();
+          $("admin-code").focus();
+        } else {
+          status.textContent = error.message;
+        }
+      }
       finally {loginBusy = false; $("admin-login-submit").disabled = false;}
     });
     $("admin-mfa-settings").hidden = !config.authenticated || config.mfaEnabled;
